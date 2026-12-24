@@ -508,7 +508,9 @@ pub const RequestHttp = struct {
                 const str = try json.nextStringOptional(scanner, null) orelse continue;
                 http.method = parseHttpMethod(str);
             } else if (mem.eql(u8, "path", key)) {
-                http.path = try json.nextStringOptional(scanner, null);
+                // Unlike the raw path, this one is decoded. A visitor can put
+                // any character in it, also those that JSON has to escape.
+                http.path = try json.nextStringOptional(scanner, gpa);
             } else if (mem.eql(u8, "protocol", key)) {
                 http.protocol = try json.nextStringOptional(scanner, null);
             } else if (mem.eql(u8, "sourceIp", key)) {
@@ -524,6 +526,7 @@ pub const RequestHttp = struct {
     }
 
     fn deinit(self: RequestHttp, gpa: Allocator) void {
+        if (self.path) |s| gpa.free(s);
         if (self.user_agent) |s| gpa.free(s);
     }
 };
@@ -532,7 +535,7 @@ test RequestHttp {
     var scanner = Scanner.initCompleteInput(testing.allocator,
         \\{
         \\  "method": "POST",
-        \\  "path": "/my/path",
+        \\  "path": "/my \"path\"",
         \\  "protocol": "HTTP/1.1",
         \\  "sourceIp": "123.123.123.123",
         \\  "userAgent": "agent \"foo\" bar"
@@ -545,7 +548,7 @@ test RequestHttp {
 
     try testing.expectEqualDeep(RequestHttp{
         .method = .POST,
-        .path = "/my/path",
+        .path = "/my \"path\"",
         .protocol = "HTTP/1.1",
         .source_ip = "123.123.123.123",
         .user_agent = "agent \"foo\" bar",
