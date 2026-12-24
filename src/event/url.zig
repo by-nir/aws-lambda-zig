@@ -361,6 +361,26 @@ test Request {
     }, request);
 }
 
+test "a request with the largest body that Lambda accepts" {
+    // Lambda accepts an event of up to 6 MB.
+    const body = try testing.allocator.alloc(u8, 6 * 1000 * 1000 - 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'A');
+
+    const event = try std.fmt.allocPrint(
+        testing.allocator,
+        \\{{"version":"2.0","body":"{s}","isBase64Encoded":true}}
+    ,
+        .{body},
+    );
+    defer testing.allocator.free(event);
+
+    const request = try parseRequest(testing.allocator, event);
+    defer request.deinit(testing.allocator);
+    try testing.expectEqual(body.len, request.body.?.len);
+    try testing.expect(request.body_is_base64);
+}
+
 pub const RequestContext = struct {
     /// The AWS account ID of the function owner.
     account_id: ?[]const u8 = null,

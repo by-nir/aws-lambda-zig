@@ -36,11 +36,38 @@ test nextExpectErr {
     try testing.expectError(error.Fail, nextExpectErr(&scanner, .null, error.Fail));
 }
 
+/// The standard library refuses to allocate a value of more than 4 MiB, but the
+/// body of a request can have up to 6 MB. The whole input is already in memory,
+/// so its size is limit enough.
+fn nextUnlimited(
+    scanner: *Scanner,
+    allocator: Allocator,
+    when: std.json.AllocWhen,
+) !std.json.Token {
+    return scanner.nextAllocMax(allocator, when, scanner.input.len);
+}
+
+test nextUnlimited {
+    const input = try test_alloc.alloc(u8, std.json.default_max_value_len + 1024);
+    defer test_alloc.free(input);
+    @memset(input, 'a');
+    input[0] = '"';
+    input[1] = '\\';
+    input[2] = 'n';
+    input[input.len - 1] = '"';
+
+    var scanner = Scanner.initCompleteInput(test_alloc, input);
+    defer scanner.deinit();
+    const string = try nextString(&scanner, test_alloc);
+    defer test_alloc.free(string);
+    try testing.expectEqual(input.len - 3, string.len);
+}
+
 /// If passed an allocator, the string will be allocated.
 /// Otherwise, returns `error.InvalidInput` if the value is escaped.
 pub fn nextString(scanner: *Scanner, allocator: ?Allocator) ![]const u8 {
     const next = if (allocator) |alloc|
-        try scanner.nextAlloc(alloc, .alloc_always)
+        try nextUnlimited(scanner, alloc, .alloc_always)
     else
         try scanner.next();
 
@@ -74,7 +101,7 @@ test nextString {
 /// Otherwise, returns `error.InvalidInput` if the value is escaped.
 pub fn nextStringOptional(scanner: *Scanner, allocator: ?Allocator) !?[]const u8 {
     const next = if (allocator) |alloc|
-        try scanner.nextAlloc(alloc, .alloc_always)
+        try nextUnlimited(scanner, alloc, .alloc_always)
     else
         try scanner.next();
 
@@ -124,7 +151,7 @@ pub fn nextStringEqual(scanner: *Scanner, expected: []const u8) !void {
 ///
 /// There is no way to tell which one it was, so use it only with an arena.
 pub fn nextText(arena: Allocator, scanner: *Scanner) !?[]const u8 {
-    return switch (try scanner.nextAlloc(arena, .alloc_if_needed)) {
+    return switch (try nextUnlimited(scanner, arena, .alloc_if_needed)) {
         .null => null,
         .string, .allocated_string => |s| s,
         else => inputError(),
