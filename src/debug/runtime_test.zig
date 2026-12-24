@@ -556,6 +556,56 @@ fn wholeStreamHandler(_: hdl.Context, _: []const u8, stream: hdl.Stream) !void {
     try testing.expectError(error.ResponseAlreadySent, stream.respond(""));
 }
 
+test "on_shutdown: runs when Lambda removes the instance" {
+    if (!HttpClient.can_interrupt) return error.SkipZigTest;
+    resetSeen();
+
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-1" },
+        .{ .request_id = "id-2" },
+    });
+    defer tester.deinit();
+    try tester.env_map.put("DATABASE", "test-db");
+
+    shutdown = .{};
+    hdl.handleSync(tester.processInit(), echoHandler, .{ .on_shutdown = shutdownHook });
+
+    try tester.expectPostCount(2);
+    try testing.expect(tester.has_extension);
+    try testing.expectEqual(1, shutdown.calls);
+    try testing.expectEqual(2, shutdown.events_before);
+    try testing.expectEqualStrings("", shutdown.request_id);
+    try testing.expectEqualStrings("test-db", shutdown.database);
+}
+
+test "on_shutdown: the function registers no extension without it" {
+    resetSeen();
+
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{.{}});
+    defer tester.deinit();
+
+    hdl.handleSync(tester.processInit(), echoHandler, .{});
+
+    try tester.expectPostCount(1);
+    try testing.expect(!tester.has_extension);
+}
+
+var shutdown: struct {
+    calls: usize = 0,
+    events_before: usize = 0,
+    request_id: []const u8 = "none",
+    database: []const u8 = "",
+} = .{};
+
+fn shutdownHook(ctx: hdl.Context) void {
+    shutdown.calls += 1;
+    shutdown.events_before = seen.events;
+    shutdown.request_id = ctx.request.id;
+    shutdown.database = keep(ctx.env("DATABASE") orelse "");
+}
+
 test "api: an init error is posted to the init error URL" {
     var tester: Tester = undefined;
     try tester.init(testing.allocator, &.{});

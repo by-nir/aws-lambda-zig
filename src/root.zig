@@ -24,6 +24,7 @@ test {
     _ = @import("runtime/api-metadata.zig");
     _ = @import("runtime/context.zig");
     _ = @import("runtime/serve.zig");
+    _ = @import("runtime/shutdown.zig");
     _ = @import("runtime/handle.zig");
 
     _ = @import("event/url.zig");
