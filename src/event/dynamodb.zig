@@ -60,7 +60,9 @@ pub fn parseEvent(arena: Allocator, event: []const u8) !Event {
 ///
 /// `state` is passed on to `processFn`. Use `{}` when there is none.
 ///
-/// Requires the same setting of the event source mapping as `encodeResponse`.
+/// Requires the same setting of the event source mapping as `encodeResponse`. If
+/// the mapping limits the retries, also turn on `BisectBatchOnFunctionError`.
+/// Otherwise, Lambda drops the later changes of the batch with the failed one.
 pub fn processEvent(
     ctx: Context,
     event: Event,

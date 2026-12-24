@@ -503,7 +503,7 @@ fn handler(ctx: lambda.Context, payload: []const u8) ![]const u8 {
 fn processMessage(ctx: lambda.Context, _: void, message: lambda.sqs.Message) !void {
     const Order = struct { id: u32 };
     const order = try std.json.parseFromSliceLeaky(Order, ctx.arena, message.body, .{});
-    // Process the order...
+    lambda.log.info("Processing the order {d}", .{order.id});
 }
 ```
 
@@ -568,7 +568,7 @@ fn handler(ctx: lambda.Context, payload: []const u8) ![]const u8 {
     return lambda.dynamodb.processEvent(ctx, event, {}, processChange);
 }
 
-fn processChange(ctx: lambda.Context, _: void, record: lambda.dynamodb.Record) !void {
+fn processChange(_: lambda.Context, _: void, record: lambda.dynamodb.Record) !void {
     if (record.change == .remove) return;
     const title = lambda.dynamodb.find(record.new_image, "title") orelse return;
     lambda.log.info("The title is {s}", .{title.string});
@@ -576,6 +576,10 @@ fn processChange(ctx: lambda.Context, _: void, record: lambda.dynamodb.Record) !
 ```
 
 The changes of an item have to be processed in order. So `processEvent` stops at the first error, and Lambda continues from that change. This requires `ReportBatchItemFailures`, the same as for [SQS](#sqs).
+
+> [!IMPORTANT]
+> Lambda repeats a change that fails until it is a day old, and later changes wait for it. Set `MaximumRetryAttempts` to give up earlier.
+> Then also turn on `BisectBatchOnFunctionError`. Without it, Lambda gives up on the failed change **and all later ones in the batch**.
 
 ### Shutdown
 Lambda removes an instance of the function after some minutes without events. To close what outlives an invocation, such as the connection to a database, set the `on_shutdown` option:
