@@ -48,7 +48,7 @@ pub const Response = struct {
     /// Useful for cases when encoding a dynamic response is impossible (e.g.
     /// can’t allocate).
     pub const internal_server_error =
-        \\{"statusCode":500,body:"Internal Server Error"}
+        \\{"statusCode":500,"body":"Internal Server Error"}
     ;
 };
 
@@ -143,6 +143,16 @@ test Response {
     ++
         \\"body":"Zm9vMTA4IQ=="
     ++ "}", binary_encoded);
+}
+
+test "Response.internal_server_error" {
+    const encoded = try encodeResponse(testing.allocator, .{
+        .status_code = .internal_server_error,
+        .body = .{ .textual = "Internal Server Error" },
+    });
+    defer testing.allocator.free(encoded);
+
+    try testing.expectEqualStrings(encoded, Response.internal_server_error);
 }
 
 /// Open a streaming HTTP response.
