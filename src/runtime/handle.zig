@@ -110,22 +110,29 @@ pub fn handleStreaming(
                 .server = server,
                 .stream = &stream,
                 .state = &state,
-            }) catch |err| {
-                if (state == .pending) {
-                    server.respondFailure(err, @errorReturnTrace()) catch {};
-                    return .abort;
-                } else {
+            }) catch |err| switch (state) {
+                .pending => {
+                    server.respondFailure(err, @errorReturnTrace()) catch return .abort;
+                    return .success;
+                },
+                .active => {
+                    Stream.logFailure(err);
+                    stream.close(.handlerFailed(err)) catch return .abort;
+                    return .success;
+                },
+                .end => {
                     log.err(
-                        "The handler returned an error after opening a stream: {s}",
+                        "The handler returned an error after ending the response: {s}",
                         .{@errorName(err)},
                     );
-                }
+                    return .success;
+                },
             };
 
             switch (state) {
                 .pending => {
-                    server.respondFailure(error.NoResponse, @errorReturnTrace()) catch {};
-                    return .abort;
+                    server.respondFailure(error.NoResponse, @errorReturnTrace()) catch return .abort;
+                    return .success;
                 },
                 .active => return if (stream.close(null)) .success else |_| .abort,
                 .end => return .success,
@@ -186,6 +193,9 @@ pub const Stream = struct {
     };
 
     /// Start streaming a response with the specified content type.
+    ///
+    /// The runtime allocates a buffer of the same length as `buffer`, because the
+    /// content may outlive the handler.
     pub fn open(self: @This(), buffer: []u8, content_type: []const u8) !*std.Io.Writer {
         return self.openPrint(buffer, content_type, "", {});
     }
@@ -197,6 +207,8 @@ pub const Stream = struct {
     /// the bytes to the HTTP request.
     /// The user MUST format the payload with proper HTTP semantics (or use an
     /// event encoder).
+    ///
+    /// See `open` for the use of `buffer`.
     pub fn openPrint(
         self: @This(),
         buffer: []u8,
@@ -230,14 +242,31 @@ pub const Stream = struct {
         self.state.* = .end;
     }
 
-    // TODO: Further investigate why Lambda’s Runtime API seems to ignore the trailer headers.
-    // /// End the response stream with a trailing HTTP error.
-    // pub fn closeWithError(self: Stream, err: anyerror, message: []const u8) !void {
-    //     if (self.state.* != .active) return;
-    //     try self.stream.close(.{
-    //         .type = err,
-    //         .message = message,
-    //     });
-    //     self.state.* = .end;
-    // }
+    /// End the response as failed, because the handler can’t complete it.
+    /// The runtime does the same when the handler returns an error.
+    ///
+    /// A client that invokes the function through the Lambda API gets the error.
+    /// A client of a **function URL does not**: it gets what was sent so far, and
+    /// then a normal end. Mark the end of the content if the client has to know.
+    pub fn fail(self: @This(), err: anyerror) !void {
+        if (self.state.* != .active) return error.InactiveStream;
+        logFailure(err);
+        self.state.* = .end;
+        try self.stream.close(.handlerFailed(err));
+    }
+
+    fn logFailure(err: anyerror) void {
+        log.err("The handler failed after opening a stream: {s}", .{@errorName(err)});
+    }
+
+    /// Send a whole response instead of a stream.
+    ///
+    /// Lets a streaming function also process events that need no stream, such
+    /// as the messages of a queue or the runs of a schedule. When there is
+    /// nothing to respond, send an empty payload.
+    pub fn respond(self: @This(), payload: []const u8) !void {
+        if (self.state.* != .pending) return error.ResponseAlreadySent;
+        try self.server.respondSuccess(payload);
+        self.state.* = .end;
+    }
 };

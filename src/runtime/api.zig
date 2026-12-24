@@ -55,6 +55,14 @@ pub const ErrorRequest = struct {
     type: anyerror,
     message: []const u8,
     // TODO: stack_trace: ?[]const []const u8,
+
+    /// Reports the error that the handler returned.
+    pub fn handlerFailed(err: anyerror) ErrorRequest {
+        return .{
+            .type = err,
+            .message = "The handler returned an error response.",
+        };
+    }
 };
 
 pub const ErrorResponse = struct {

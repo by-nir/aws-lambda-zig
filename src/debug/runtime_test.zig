@@ -445,6 +445,117 @@ fn failingStreamHandler(_: hdl.Context, _: []const u8, _: hdl.Stream) !void {
     return error.KaBoOoOm;
 }
 
+test "handleStream: keeps serving after an error is reported" {
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-1" },
+        .{ .request_id = "id-2" },
+    });
+    defer tester.deinit();
+
+    hdl.handleStreaming(tester.processInit(), failingStreamHandler, .{});
+
+    try tester.expectPostCount(2);
+    try tester.expectPath(0, URL_BASE ++ "invocation/id-1/error");
+    try tester.expectPath(1, URL_BASE ++ "invocation/id-2/error");
+}
+
+test "handleStream: a handler that does not respond is reported" {
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-1" },
+        .{ .request_id = "id-2" },
+    });
+    defer tester.deinit();
+
+    hdl.handleStreaming(tester.processInit(), silentStreamHandler, .{});
+
+    try tester.expectPostCount(2);
+    try tester.expectPath(1, URL_BASE ++ "invocation/id-2/error");
+    try testing.expectEqualStrings(
+        "Handler.NoResponse",
+        (try tester.post(1)).header("Lambda-Runtime-Function-Error-Type").?,
+    );
+}
+
+fn silentStreamHandler(_: hdl.Context, _: []const u8, _: hdl.Stream) !void {}
+
+test "handleStream: a handler error after opening ends the stream with trailers" {
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-half", .payload = "return" },
+        .{ .request_id = "id-fail", .payload = "fail" },
+    });
+    defer tester.deinit();
+
+    hdl.handleStreaming(tester.processInit(), halfStreamHandler, .{});
+
+    // Whether the handler returns the error or passes it to `fail`, the client
+    // gets the same.
+    try tester.expectPostCount(2);
+    for (0..2) |i| {
+        const post = try tester.post(i);
+        try testing.expectEqualStrings("first half\n", post.body);
+        try testing.expectEqualStrings(
+            "Handler.KaBoOoOm",
+            post.trailer("Lambda-Runtime-Function-Error-Type").?,
+        );
+    }
+}
+
+fn halfStreamHandler(_: hdl.Context, event: []const u8, stream: hdl.Stream) !void {
+    var buffer: [64]u8 = undefined;
+    const writer = try stream.open(&buffer, "text/plain");
+    try writer.writeAll("first half\n");
+
+    if (std.mem.eql(u8, event, "return")) return error.KaBoOoOm;
+    try stream.fail(error.KaBoOoOm);
+    try testing.expectError(error.InactiveStream, stream.fail(error.KaBoOoOm));
+}
+
+test "handleStream: sends what the handler left in the buffer" {
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-left" },
+    });
+    defer tester.deinit();
+
+    hdl.handleStreaming(tester.processInit(), leaveStreamHandler, .{});
+
+    try tester.expectPostCount(1);
+    try tester.expectBody(0, "not published");
+}
+
+/// Its buffer is gone when the runtime closes the stream.
+noinline fn leaveStreamHandler(_: hdl.Context, _: []const u8, stream: hdl.Stream) !void {
+    var buffer: [64]u8 = undefined;
+    const writer = try stream.open(&buffer, "text/plain");
+    try writer.writeAll("not published");
+}
+
+test "handleStream: responds without a stream" {
+    var tester: Tester = undefined;
+    try tester.init(testing.allocator, &.{
+        .{ .request_id = "id-whole" },
+    });
+    defer tester.deinit();
+
+    hdl.handleStreaming(tester.processInit(), wholeStreamHandler, .{});
+
+    try tester.expectPostCount(1);
+    try tester.expectPath(0, URL_BASE ++ "invocation/id-whole/response");
+    try tester.expectBody(0, "{\"batchItemFailures\":[]}");
+
+    const post = try tester.post(0);
+    try testing.expect(!post.chunked);
+    try testing.expectEqual(null, post.header("Lambda-Runtime-Function-Response-Mode"));
+}
+
+fn wholeStreamHandler(_: hdl.Context, _: []const u8, stream: hdl.Stream) !void {
+    try stream.respond("{\"batchItemFailures\":[]}");
+    try testing.expectError(error.ResponseAlreadySent, stream.respond(""));
+}
+
 test "api: an init error is posted to the init error URL" {
     var tester: Tester = undefined;
     try tester.init(testing.allocator, &.{});

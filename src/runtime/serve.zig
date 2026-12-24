@@ -186,10 +186,7 @@ pub const Server = struct {
             }
         }
 
-        const request = api.ErrorRequest{
-            .type = err,
-            .message = "The handler returned an error response.",
-        };
+        const request: api.ErrorRequest = .handlerFailed(err);
 
         const alloc = self.arena.allocator();
         const result =
@@ -246,11 +243,17 @@ pub const Server = struct {
         prelude_args: anytype,
     ) !Stream {
         const arena = self.arena.allocator();
+
+        // The runtime closes the stream after the handler returned, and has to
+        // send what is still in the buffer. The handler’s buffer is often on its
+        // stack, so by then it is gone.
+        const owned_buffer = try arena.alloc(u8, buffer.len);
+
         const request, const body =
             api.streamInvocationOpen(
                 arena,
                 &self.http,
-                buffer,
+                owned_buffer,
                 self.invocation,
                 content_type,
                 prelude_raw_http,
