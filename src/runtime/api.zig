@@ -55,6 +55,14 @@ pub const ErrorRequest = struct {
     type: anyerror,
     message: []const u8,
     // TODO: stack_trace: ?[]const []const u8,
+
+    /// Reports the error that the handler returned.
+    pub fn handlerFailed(err: anyerror) ErrorRequest {
+        return .{
+            .type = err,
+            .message = "The handler returned an error response.",
+        };
+    }
 };
 
 pub const ErrorResponse = struct {
@@ -86,8 +94,21 @@ pub fn sendInitFail(arena: Allocator, client: *Client, err: ErrorRequest) Error!
 
 /// This is an iterator-style blocking API call. Runtime makes this request when
 /// it is ready to process a new invoke.
-pub fn sendInvocationNext(arena: Allocator, client: *Client) Error!InvocationNextResult {
-    var result = try sendRequest(arena, client, URL_INVOC_NEXT, null, &.{});
+///
+/// It returns `error.Interrupted` when there is something to read from the
+/// `interrupt` file before the next event arrives.
+pub fn sendInvocationNext(
+    arena: Allocator,
+    client: *Client,
+    interrupt: ?std.posix.fd_t,
+) (Error || error{Interrupted})!InvocationNextResult {
+    var result = client.send(arena, URL_INVOC_NEXT, null, .{
+        .interrupt = interrupt,
+    }) catch |e| {
+        if (e == error.Interrupted) return error.Interrupted;
+        log.err("[Send Request] Client failed: {s}, Path: {s}", .{ @errorName(e), URL_INVOC_NEXT });
+        return error.ClientError;
+    };
     return .init(arena, &result);
 }
 

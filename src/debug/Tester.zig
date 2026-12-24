@@ -21,16 +21,23 @@
 //! used up, the tester answers HTTP 500, which is the status the Runtime API
 //! uses to tell a runtime to exit. That is what ends the event loop and returns
 //! control to the test.
+//!
+//! A function with the `on_shutdown` option gets `SIGTERM` instead, the way
+//! Lambda announces that it removes an instance.
 
 const std = @import("std");
 const net = std.Io.net;
 const testing = std.testing;
+const HttpClient = @import("../utils/Http.zig");
 
 const ENV_ORIGIN = "AWS_LAMBDA_RUNTIME_API";
 
 /// The reply the API sends when the runtime posts an event’s result back.
 const REPLY_ACCEPTED =
     \\{"status":"OK"}
+;
+const REPLY_REGISTERED =
+    \\{"functionName":"test","functionVersion":"$LATEST","handler":"bootstrap"}
 ;
 const REPLY_FAILED =
     \\{"errorMessage":"Scripted failure.","errorType":"TesterError"}
@@ -130,11 +137,17 @@ script: []const Event,
 served: usize,
 /// The requests the runtime sent back.
 records: std.ArrayList(Record),
+/// The connections of the requests that wait for the function’s shutdown.
+waiting: std.ArrayList(net.Stream),
+/// Whether the runtime registered an extension to learn about its shutdown.
+has_extension: bool,
 /// The first error the background thread ran into, if any.
 thread_err: ?anyerror,
 
 /// Backs the process init value the runtime is given.
 arena: std.heap.ArenaAllocator,
+/// The environment of the function. Add what the handler reads before you start
+/// the runtime.
 env_map: std.process.Environ.Map,
 
 /// Starts the fake API. The tester holds pointers to itself, so it must not be
@@ -144,6 +157,8 @@ pub fn init(self: *@This(), gpa: std.mem.Allocator, script: []const Event) !void
     self.script = script;
     self.served = 0;
     self.records = .empty;
+    self.waiting = .empty;
+    self.has_extension = false;
     self.thread_err = null;
     self.stopping = .init(false);
     self.stopped = false;
@@ -179,6 +194,7 @@ pub fn deinit(self: *@This()) void {
 
     for (self.records.items) |record| record.deinit(self.gpa);
     self.records.deinit(self.gpa);
+    self.waiting.deinit(self.gpa);
 
     self.env_map.deinit();
     self.arena.deinit();
@@ -201,6 +217,7 @@ pub fn stop(self: *@This()) void {
     } else |_| {}
 
     self.thread.join();
+    for (self.waiting.items) |stream| stream.close(self.io);
     self.listener.deinit(self.io);
 }
 
@@ -280,13 +297,15 @@ fn run(self: *@This()) void {
             self.captureError(err);
             return;
         };
-        defer stream.close(self.io);
-
-        if (self.stopping.load(.acquire)) return;
+        if (self.stopping.load(.acquire)) return stream.close(self.io);
 
         // A failed connection is not fatal: the runtime sees the failure, ends
         // its event loop, and the test carries on to its assertions.
-        self.serve(stream) catch |err| self.captureError(err);
+        const is_done = self.serve(stream) catch |err| blk: {
+            self.captureError(err);
+            break :blk true;
+        };
+        if (is_done) stream.close(self.io);
     }
 }
 
@@ -300,7 +319,9 @@ fn captureError(self: *@This(), err: anyerror) void {
     }
 }
 
-fn serve(self: *@This(), stream: net.Stream) !void {
+/// Returns whether the connection is done. Otherwise, it stays open until the
+/// tester stops.
+fn serve(self: *@This(), stream: net.Stream) !bool {
     var recv_buffer: [16 * 1024]u8 = undefined;
     var send_buffer: [16 * 1024]u8 = undefined;
     var reader = stream.reader(self.io, &recv_buffer);
@@ -308,11 +329,39 @@ fn serve(self: *@This(), stream: net.Stream) !void {
     var server: std.http.Server = .init(&reader.interface, &writer.interface);
 
     var request = try server.receiveHead();
-    if (std.mem.endsWith(u8, request.head.target, "/invocation/next")) {
-        return self.serveNext(&request);
+    if (std.mem.endsWith(u8, request.head.target, "/extension/register")) {
+        self.has_extension = true;
+        try self.serveRegister(&request);
+    } else if (std.mem.endsWith(u8, request.head.target, "/extension/event/next")) {
+        // Lambda has no events for the runtime’s own extension.
+        try self.waiting.append(self.gpa, stream);
+        return false;
+    } else if (std.mem.endsWith(u8, request.head.target, "/invocation/next")) {
+        if (self.has_extension and self.served == self.script.len) {
+            try self.waiting.append(self.gpa, stream);
+            terminate();
+            return false;
+        }
+        try self.serveNext(&request);
     } else {
-        return self.serveResult(&request);
+        try self.serveResult(&request);
     }
+    return true;
+}
+
+/// Announces the end of the instance, the way Lambda does. The runtime catches
+/// the signal, so it does not end the tests.
+fn terminate() void {
+    if (!HttpClient.can_interrupt) return;
+    std.posix.raise(.TERM) catch {};
+}
+
+fn serveRegister(_: *@This(), request: *std.http.Server.Request) !void {
+    return request.respond(REPLY_REGISTERED, .{
+        .status = .ok,
+        .keep_alive = false,
+        .extra_headers = &.{.{ .name = "Lambda-Extension-Identifier", .value = "test-extension" }},
+    });
 }
 
 /// Serves the next scripted event, or ends the runtime’s event loop.

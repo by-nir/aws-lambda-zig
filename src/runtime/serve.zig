@@ -1,6 +1,7 @@
 const std = @import("std");
 const api = @import("api.zig");
 const ctx = @import("context.zig");
+const Shutdown = @import("shutdown.zig");
 const HttpClient = @import("../utils/Http.zig");
 const log = @import("../utils/log.zig").runtime;
 
@@ -18,7 +19,20 @@ pub const InvocationResult = enum {
     abort,
 };
 
-pub const Options = struct {};
+pub const Options = struct {
+    /// Called once, when Lambda is about to remove the instance. Use it to close
+    /// what outlives an invocation, such as the connection to a database.
+    ///
+    /// It has 500 milliseconds to finish. The environment, the allocators, and
+    /// the I/O of the context are ready to use, but there is no request.
+    ///
+    /// Don’t rely on it for work that must happen: Lambda does not call it when
+    /// the function crashes or times out.
+    ///
+    /// Lambda only announces the end to a function that has an extension. So the
+    /// runtime registers one, which counts towards the limit of 10 extensions.
+    on_shutdown: ?*const fn (ctx: ctx.Context) void = null,
+};
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -28,12 +42,16 @@ pub const Server = struct {
     http: HttpClient,
     env: *std.process.Environ.Map,
     invocation: api.Invocation = .{},
+    options: Options,
+    shutdown: ?Shutdown,
 
-    pub fn init(self: *@This(), proc_init: std.process.Init, _: Options) !void {
+    pub fn init(self: *@This(), proc_init: std.process.Init, options: Options) !void {
         errdefer self.* = undefined;
 
         self.gpa = proc_init.gpa;
         self.env = proc_init.environ_map;
+        self.options = options;
+        self.shutdown = null;
 
         self.arena = blk: {
             const child_alloc =
@@ -70,9 +88,25 @@ pub const Server = struct {
             const msg = "Creating a HTTP client failed";
             return initFailed(self.arena.allocator(), null, err, msg);
         };
+        errdefer self.http.deinit();
+
+        if (options.on_shutdown != null) {
+            self.shutdown = @as(Shutdown, undefined);
+            self.shutdown.?.init(self.arena.allocator(), &self.http) catch |err| switch (err) {
+                error.NotAvailable => {
+                    log.err("Lambda will not call `on_shutdown`.", .{});
+                    self.shutdown = null;
+                },
+                else => {
+                    const msg = "Preparing the shutdown failed";
+                    return initFailed(self.arena.allocator(), &self.http, err, msg);
+                },
+            };
+        }
     }
 
     pub fn deinit(self: *@This()) void {
+        if (self.shutdown) |*shutdown| shutdown.deinit();
         self.http.deinit();
         self.arena.deinit();
         self.threaded.deinit();
@@ -129,8 +163,14 @@ pub const Server = struct {
         };
         ctx.loadMeta(&context, self.env);
 
+        const interrupt = if (self.shutdown) |s| s.interruptFd() else null;
+
         // Request the next event
-        while (api.sendInvocationNext(self.arena.allocator(), &self.http)) |next| {
+        while (api.sendInvocationNext(
+            self.arena.allocator(),
+            &self.http,
+            interrupt,
+        )) |next| {
             // Handle the event
             switch (next) {
                 // Failed retrieving the event
@@ -162,8 +202,12 @@ pub const Server = struct {
 
             // Clean-up ahead of the next invocation
             _ = self.arena.reset(.retain_capacity);
-        } else |err| {
-            log.err("Requesting the next invocation failed: {s}", .{@errorName(err)});
+        } else |err| switch (err) {
+            error.Interrupted => {
+                context.request = .{};
+                self.options.on_shutdown.?(context);
+            },
+            else => log.err("Requesting the next invocation failed: {s}", .{@errorName(err)}),
         }
     }
 
@@ -186,10 +230,7 @@ pub const Server = struct {
             }
         }
 
-        const request = api.ErrorRequest{
-            .type = err,
-            .message = "The handler returned an error response.",
-        };
+        const request: api.ErrorRequest = .handlerFailed(err);
 
         const alloc = self.arena.allocator();
         const result =
@@ -246,11 +287,17 @@ pub const Server = struct {
         prelude_args: anytype,
     ) !Stream {
         const arena = self.arena.allocator();
+
+        // The runtime closes the stream after the handler returned, and has to
+        // send what is still in the buffer. The handler’s buffer is often on its
+        // stack, so by then it is gone.
+        const owned_buffer = try arena.alloc(u8, buffer.len);
+
         const request, const body =
             api.streamInvocationOpen(
                 arena,
                 &self.http,
-                buffer,
+                owned_buffer,
                 self.invocation,
                 content_type,
                 prelude_raw_http,

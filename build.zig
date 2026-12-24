@@ -55,9 +55,22 @@ fn addUnitTests(b: *std.Build, zon_mod: *std.Build.Module) void {
     });
     const run_zip_tests = b.addRunArtifact(zip_tests);
 
+    // The tests of a demo use the library the way an application does.
+    const demo_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("demo/events.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "aws-lambda", .module = lib },
+            },
+        }),
+    });
+    const run_demo_tests = b.addRunArtifact(demo_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
     test_step.dependOn(&run_zip_tests.step);
+    test_step.dependOn(&run_demo_tests.step);
 }
 
 fn addDemos(b: *std.Build, zon_mod: *std.Build.Module) void {
@@ -81,6 +94,7 @@ fn addDemos(b: *std.Build, zon_mod: *std.Build.Module) void {
     addDemo(b, target, optimize, "fail", "demo/fail.zig", lib, zip_tool);
     addDemo(b, target, optimize, "oversize", "demo/oversize.zig", lib, zip_tool);
     addDemo(b, target, optimize, "terminate", "demo/terminate.zig", lib, zip_tool);
+    addDemo(b, target, optimize, "events", "demo/events.zig", lib, zip_tool);
     addDemo(b, target, optimize, "stream", "demo/stream.zig", lib, zip_tool);
     addDemo(b, target, optimize, "url_buffer", "demo/url_buffer.zig", lib, zip_tool);
     addDemo(b, target, optimize, "url_stream", "demo/url_stream.zig", lib, zip_tool);

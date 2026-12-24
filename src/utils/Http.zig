@@ -18,6 +18,13 @@ const USER_AGENT = std.fmt.comptimePrint(
     .{ package_version, builtin.zig_version_string },
 );
 
+/// Whether `Options.interrupt` works on this system. Lambda runs on Linux, but
+/// tests also run on the developer’s machine.
+pub const can_interrupt = switch (builtin.os.tag) {
+    .windows, .wasi => false,
+    else => true,
+};
+
 uri: std.Uri,
 client: Client,
 
@@ -47,6 +54,10 @@ pub fn deinit(self: *@This()) void {
 pub const Options = struct {
     request: Request.Headers = .{},
     headers: ?[]const Header = null,
+
+    /// Gives up on the response with `error.Interrupted` as soon as there is
+    /// something to read from this file. Requires `can_interrupt`.
+    interrupt: ?std.posix.fd_t = null,
 };
 
 pub const Result = struct {
@@ -91,9 +102,41 @@ pub fn sendUri(
         try req.sendBodiless();
     }
 
+    if (can_interrupt) if (options.interrupt) |fd| try waitForResponse(&req, fd);
+
     // The runtime does not follow redirects, so no buffer is needed.
     var res = try req.receiveHead(&.{});
     return parseResponse(arena, &res);
+}
+
+/// Blocks until the response starts, unless the other file is readable first.
+fn waitForResponse(req: *Request, interrupt: std.posix.fd_t) !void {
+    const socket = req.connection.?.stream_reader.stream.socket.handle;
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = interrupt, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = try std.posix.poll(&fds, -1);
+    if (fds[0].revents != 0) return error.Interrupted;
+}
+
+/// Sends a request without waiting for its response.
+/// Pass the result to `abandon` once the response has no more use.
+pub fn sendUnanswered(self: *@This(), path: []const u8, headers: []const Header) !Request {
+    var req = try self.client.request(.GET, self.uriFor(path), .{
+        .headers = prepareHeaders(.{}),
+        .extra_headers = headers,
+    });
+    errdefer abandon(&req);
+    try req.sendBodiless();
+    return req;
+}
+
+/// Closes the connection of a request that is still waiting for its response.
+pub fn abandon(req: *Request) void {
+    // Otherwise the client would use the connection for another request.
+    req.connection.?.closing = true;
+    req.deinit();
 }
 
 pub fn openStream(

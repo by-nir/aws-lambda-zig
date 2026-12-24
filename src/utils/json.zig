@@ -119,6 +119,69 @@ pub fn nextStringEqual(scanner: *Scanner, expected: []const u8) !void {
     try nextStringEqualErr(scanner, expected, Error.InvalidInput);
 }
 
+/// Reads a string without copying it when possible: the result points into the
+/// scanner’s input, unless the string has escapes and must be allocated.
+///
+/// There is no way to tell which one it was, so use it only with an arena.
+pub fn nextText(arena: Allocator, scanner: *Scanner) !?[]const u8 {
+    return switch (try scanner.nextAlloc(arena, .alloc_if_needed)) {
+        .null => null,
+        .string, .allocated_string => |s| s,
+        else => inputError(),
+    };
+}
+
+test nextText {
+    var arena: std.heap.ArenaAllocator = .init(test_alloc);
+    defer arena.deinit();
+
+    const input = "[\"foo\", \"f\\\"o\", \"\", null, 1]";
+    var scanner = Scanner.initCompleteInput(test_alloc, input);
+    defer scanner.deinit();
+    try nextExpect(&scanner, .array_begin);
+
+    const plain = (try nextText(arena.allocator(), &scanner)).?;
+    try testing.expectEqualStrings("foo", plain);
+    try testing.expectEqual(input[2..].ptr, plain.ptr);
+
+    try testing.expectEqualDeep("f\"o", try nextText(arena.allocator(), &scanner));
+    try testing.expectEqualDeep("", try nextText(arena.allocator(), &scanner));
+    try testing.expectEqual(null, try nextText(arena.allocator(), &scanner));
+    try testing.expectError(Error.InvalidInput, nextText(arena.allocator(), &scanner));
+}
+
+/// Returns the JSON text of the next value, whatever its type is.
+/// The result points into the scanner’s input, which must be complete.
+pub fn nextRaw(scanner: *Scanner) ![]const u8 {
+    // Peeking moves the cursor to the value’s first character.
+    _ = try scanner.peekNextTokenType();
+    const start = scanner.cursor;
+    try scanner.skipValue();
+    return scanner.input[start..scanner.cursor];
+}
+
+test nextRaw {
+    var scanner = Scanner.initCompleteInput(test_alloc,
+        \\{ "a" : { "b": [1, "]"] } , "c":12.5, "d" : "x\"y" ,"e":null }
+    );
+    defer scanner.deinit();
+
+    var it = try ObjectIterator.init(test_alloc, &scanner);
+    defer it.deinit();
+    for ([_][]const u8{
+        \\{ "b": [1, "]"] }
+        ,
+        "12.5",
+        \\"x\"y"
+        ,
+        "null",
+    }) |expected| {
+        _ = try it.next();
+        try testing.expectEqualStrings(expected, try nextRaw(&scanner));
+    }
+    try testing.expectEqual(null, try it.next());
+}
+
 /// Assumes expected string does not require escaping.
 pub fn nextStringEqualErr(scanner: *Scanner, expected: []const u8, err: anyerror) !void {
     if (!std.mem.eql(u8, expected, try nextString(scanner, null))) {
@@ -168,6 +231,40 @@ test nextNumber {
     scanner.deinit();
     scanner = Scanner.initCompleteInput(test_alloc, "null");
     try testing.expectError(Error.InvalidInput, nextNumber(&scanner, u8));
+}
+
+/// Reads a number that AWS sends as a string, such as `"1545082649183"`.
+pub fn nextNumberText(arena: Allocator, scanner: *Scanner, comptime T: type) !T {
+    const text = try nextText(arena, scanner) orelse return inputError();
+    return std.fmt.parseInt(T, text, 10);
+}
+
+test nextNumberText {
+    var scanner = Scanner.initCompleteInput(test_alloc, "[\"1545082649183\", 1]");
+    defer scanner.deinit();
+    try nextExpect(&scanner, .array_begin);
+    try testing.expectEqual(1545082649183, try nextNumberText(test_alloc, &scanner, i64));
+    try testing.expectError(Error.InvalidInput, nextNumberText(test_alloc, &scanner, i64));
+}
+
+/// Reads and decodes a base64 string.
+pub fn nextBase64(arena: Allocator, scanner: *Scanner) ![]const u8 {
+    const text = try nextText(arena, scanner) orelse return inputError();
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try arena.alloc(u8, try decoder.calcSizeForSlice(text));
+    try decoder.decode(bytes, text);
+    return bytes;
+}
+
+test nextBase64 {
+    var arena: std.heap.ArenaAllocator = .init(test_alloc);
+    defer arena.deinit();
+
+    var scanner = Scanner.initCompleteInput(test_alloc, "[\"Zm9vMTA4IQ==\", \"?\"]");
+    defer scanner.deinit();
+    try nextExpect(&scanner, .array_begin);
+    try testing.expectEqualStrings("foo108!", try nextBase64(arena.allocator(), &scanner));
+    try testing.expectError(error.InvalidPadding, nextBase64(arena.allocator(), &scanner));
 }
 
 pub fn nextBool(scanner: *Scanner) !bool {
