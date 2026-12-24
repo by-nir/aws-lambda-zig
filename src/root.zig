@@ -9,6 +9,11 @@ pub const handleWriter = hdl.handleWriter;
 pub const handleStream = hdl.handleStreaming;
 
 // Events
+pub const EventSource = @import("event/source.zig").EventSource;
+pub const dynamodb = @import("event/dynamodb.zig");
+pub const event_bridge = @import("event/event_bridge.zig");
+pub const s3 = @import("event/s3.zig");
+pub const sqs = @import("event/sqs.zig");
 pub const url = @import("event/url.zig");
 
 // Utils
@@ -27,6 +32,12 @@ test {
     _ = @import("runtime/shutdown.zig");
     _ = @import("runtime/handle.zig");
 
+    _ = @import("event/batch.zig");
+    _ = @import("event/dynamodb.zig");
+    _ = @import("event/event_bridge.zig");
+    _ = @import("event/s3.zig");
+    _ = @import("event/source.zig");
+    _ = @import("event/sqs.zig");
     _ = @import("event/url.zig");
 
     _ = @import("debug/Tester.zig");
