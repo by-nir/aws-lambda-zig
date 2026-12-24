@@ -14,6 +14,10 @@ credentials of the function’s execution role in its environment.
 
 - **The event payload.** With `lambda.handle` and its variants it reaches the
   handler as raw bytes. Anyone who may invoke the function controls it.
+- **Events of other services**, parsed by the rest of `src/event/`. The bodies of
+  queue messages, the keys of S3 objects, and the items of a DynamoDB table are
+  often the input of a stranger that another program passed on. AWS builds the
+  JSON around them.
 - **Lambda function URLs**, parsed by `src/event/url.zig` and
   `src/utils/json.zig`. Function URLs may be public, so an anonymous client on
   the internet controls the path, the query, the headers, the cookies, and the
@@ -39,7 +43,7 @@ credentials of the function’s execution role in its environment.
 - Less: `build.zig` and `build/`. They run on the developer’s machine, on the
   developer’s own files.
 - Out of scope: `demo/`, other than as a way to reach the library, and
-  `src/debug/`, which only the tests use. Bugs in Zig’s standard library are
+  `src/debug/` and `src/testing.zig`, which only tests use. Bugs in Zig’s standard library are
   out of scope too, unless the library uses it incorrectly.
 
 ## How to exercise it

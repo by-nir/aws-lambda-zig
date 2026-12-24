@@ -19,6 +19,7 @@ pub const url = @import("event/url.zig");
 // Utils
 pub const KeyVal = @import("utils/KeyVal.zig");
 pub const log = @import("utils/log.zig").handler;
+pub const testing = @import("testing.zig");
 
 test {
     _ = @import("utils/KeyVal.zig");
@@ -40,6 +41,7 @@ test {
     _ = @import("event/sqs.zig");
     _ = @import("event/url.zig");
 
+    _ = @import("testing.zig");
     _ = @import("debug/Tester.zig");
     _ = @import("debug/runtime_test.zig");
 }

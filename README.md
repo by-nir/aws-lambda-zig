@@ -35,10 +35,10 @@ Minimal [Hello World](#hello-world) demo:
 - [ ] Telemetry API
 - [x] Response streaming
 - [x] CloudWatch & X-Ray integration
-- [ ] Lifecycle hooks
+- [x] Lifecycle hooks ([shutdown](#shutdown))
 - [x] Build system target configuration
 - [x] Build system zip packaging
-- [ ] Testing utilities
+- [x] [Testing utilities](#testing)
 
 ### Service Events
 _Feel free to open an issue for additional integrations, or better yet, open a pull request._
@@ -46,10 +46,11 @@ _Feel free to open an issue for additional integrations, or better yet, open a p
 - [ ] Unified HTTP
 - [x] Lambda URLs
 - [ ] API Gateway
-- [ ] S3
-- [ ] SQS
+- [x] [S3](#s3)
+- [x] [SQS](#sqs)
 - [ ] SNS
-- [ ] DynamoDB
+- [x] [DynamoDB](#dynamodb)
+- [x] [EventBridge & schedules](#eventbridge--schedules)
 - [ ] Data Firehose
 
 ## Quick Start
@@ -440,7 +441,7 @@ fn handler(
 Instead of returning the payload from the handler, a streaming handler uses the _stream delegate_.
 
 Once the content type is known, the handler should call `stream.open(&buffer, content_type)` to open the response stream. After that, it can append content incrementally.
-_Closing the stream is optional._
+_Closing the stream is optional._ The runtime sends what is left and closes the stream after the handler returns.
 
 | Method | Description |
 | ------ | ----------- |
@@ -448,6 +449,187 @@ _Closing the stream is optional._
 | `stream.openPrint(&buffer, content_type, fmt, args)` | Opens the response stream for a provided HTTP content type and initial body payload. The user MUST format the payload with proper HTTP semantics (or use a Event Encoder). |
 | `stream.publish()` | Send the partial response buffer to the client. |
 | `stream.close()` | Optionally conclude the response stream while continuing to process the event. |
+| `stream.fail(err)` | Conclude the response stream as failed. The runtime does the same when the handler returns an error. |
+| `stream.respond(payload)` | Send a whole response **instead** of a stream, for example to a [queue](#sqs). |
+
+> [!WARNING]
+> A client of a [function URL](#lambda-urls) can’t tell a stream that failed from a complete one: Lambda gives it the part that was sent, and then a normal end.
+> When the client has to know, mark the end of the content yourself.
+> A client that invokes the function through the Lambda API does get the error.
+
+### Events of AWS Services
+Every service sends an event of its own shape. The library parses the event into a struct, so the handler doesn’t have to deal with the JSON payload:
+
+| Service | Parse the event | Setup |
+| ------- | --------------- | ----- |
+| [Lambda URLs](#lambda-urls) | `lambda.url.parseRequest` | Function URL |
+| [SQS](#sqs) | `lambda.sqs.parseEvent` | Event source mapping |
+| [EventBridge & schedules](#eventbridge--schedules) | `lambda.event_bridge.parseEvent` | Schedule, or rule |
+| [S3](#s3) | `lambda.s3.parseEvent` | Event notification of the bucket |
+| [DynamoDB](#dynamodb) | `lambda.dynamodb.parseEvent` | Event source mapping of the table’s stream |
+
+Pass the arena of the context to the parser. The result may point into the payload, and is valid until the handler returns.
+
+A single function can process events of several services:
+
+```zig
+fn handler(ctx: lambda.Context, payload: []const u8) ![]const u8 {
+    switch (lambda.EventSource.detect(payload)) {
+        .sqs => {
+            const event = try lambda.sqs.parseEvent(ctx.arena, payload);
+            return lambda.sqs.processEvent(ctx, event, {}, processMessage);
+        },
+        .event_bridge => {
+            const event = try lambda.event_bridge.parseEvent(ctx.arena, payload);
+            try processJob(ctx, event);
+            return "";
+        },
+        else => return error.UnexpectedEvent,
+    }
+}
+```
+
+A [streaming function](#response-streaming) can do the same. Answer these events with `stream.respond(payload)` instead of opening a stream.
+
+#### SQS
+By default, one message that fails makes SQS deliver the **whole batch** again. `lambda.sqs.processEvent` calls a function for each message, and reports those that returned an error. SQS then only delivers these again.
+
+```zig
+fn handler(ctx: lambda.Context, payload: []const u8) ![]const u8 {
+    const event = try lambda.sqs.parseEvent(ctx.arena, payload);
+    return lambda.sqs.processEvent(ctx, event, {}, processMessage);
+}
+
+fn processMessage(ctx: lambda.Context, _: void, message: lambda.sqs.Message) !void {
+    const Order = struct { id: u32 };
+    const order = try std.json.parseFromSliceLeaky(Order, ctx.arena, message.body, .{});
+    // Process the order...
+}
+```
+
+The third parameter of `processEvent` is passed on to the function, for state that it needs.
+
+In a FIFO queue, the messages after the failed one are not processed. They are delivered again together with it, so the order stays the same.
+
+> [!IMPORTANT]
+> Add `ReportBatchItemFailures` to the `FunctionResponseTypes` of the event source mapping.
+> Without it, Lambda ignores the response and **deletes the messages that failed**.
+
+To process the messages in another way, for example all at once, report the failed ones with `lambda.sqs.encodeResponse(ctx.arena, failed_ids)`.
+
+#### EventBridge & Schedules
+EventBridge has two ways to call a function on a schedule: the newer _EventBridge Scheduler_, and the rules of an event bus. Both send the same event, and so do the other AWS services and applications that put events on a bus.
+
+```zig
+fn processJob(ctx: lambda.Context, event: lambda.event_bridge.Event) !void {
+    if (!event.isSchedule()) return error.UnexpectedEvent;
+
+    const Input = struct { job: enum { cleanup, report } };
+    const input = try event.parseDetail(Input, ctx.arena);
+    switch (input.job) {
+        .cleanup => {}, // Clean up...
+        .report => {}, // Send a report about `event.time`...
+    }
+}
+```
+
+A schedule has no detail of its own. To tell the function what to do, set the _input_ of the schedule’s target. EventBridge Scheduler replaces the keywords in it. With this input, the event has the same shape as the default one:
+
+```json
+{
+  "id": "<aws.scheduler.execution-id>",
+  "source": "aws.scheduler",
+  "detail-type": "Scheduled Event",
+  "time": "<aws.scheduler.scheduled-time>",
+  "resources": ["<aws.scheduler.schedule-arn>"],
+  "detail": { "job": "cleanup" }
+}
+```
+
+EventBridge doesn’t wait for the response, so return an empty one. When the handler returns an error, Lambda calls it again, up to two times by default.
+
+#### S3
+```zig
+const event = try lambda.s3.parseEvent(ctx.arena, payload);
+for (event.records) |record| {
+    if (!std.mem.startsWith(u8, record.name, "ObjectCreated:")) continue;
+    lambda.log.info("{s} has {d} bytes", .{ record.object.key, record.object.size.? });
+}
+```
+
+S3 encodes the key of the object in the event. The parser decodes it, so `object.key` is ready to use.
+
+S3 may deliver events in a different order than they happened. `object.isBefore(other_object)` compares two events of the same key.
+
+#### DynamoDB
+```zig
+fn handler(ctx: lambda.Context, payload: []const u8) ![]const u8 {
+    const event = try lambda.dynamodb.parseEvent(ctx.arena, payload);
+    return lambda.dynamodb.processEvent(ctx, event, {}, processChange);
+}
+
+fn processChange(ctx: lambda.Context, _: void, record: lambda.dynamodb.Record) !void {
+    if (record.change == .remove) return;
+    const title = lambda.dynamodb.find(record.new_image, "title") orelse return;
+    lambda.log.info("The title is {s}", .{title.string});
+}
+```
+
+The changes of an item have to be processed in order. So `processEvent` stops at the first error, and Lambda continues from that change. This requires `ReportBatchItemFailures`, the same as for [SQS](#sqs).
+
+### Shutdown
+Lambda removes an instance of the function after some minutes without events. To close what outlives an invocation, such as the connection to a database, set the `on_shutdown` option:
+
+```zig
+pub fn main(init: std.process.Init) void {
+    lambda.handle(init, handler, .{
+        .on_shutdown = closeConnections,
+    });
+}
+
+fn closeConnections(ctx: lambda.Context) void {
+    // ...
+}
+```
+
+The function has 500 milliseconds to finish. Lambda doesn’t call it when the handler crashes or times out, so don’t rely on it for work that must happen.
+
+> [!NOTE]
+> Lambda only announces the shutdown to a function that has an extension.
+> With this option, the runtime registers an internal one, which counts towards the limit of 10 extensions per function.
+
+### Testing
+`lambda.testing.invoke` runs a handler with the real runtime around it, but without AWS:
+
+```zig
+test "reports the messages that failed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const event = try lambda.testing.sqsEvent(arena.allocator(), &.{
+        .{ .id = "1", .body = "{\"id\":108}" },
+        .{ .id = "2", .body = "not an order" },
+    });
+    const result =
+        try lambda.testing.invoke(std.testing.allocator, lambda.handle, handler, event, .{});
+    defer result.deinit();
+
+    try std.testing.expectEqualStrings(
+        \\{"batchItemFailures":[{"itemIdentifier":"2"}]}
+    , try result.expectSuccess());
+}
+```
+
+| Function | Description |
+| -------- | ----------- |
+| `testing.invoke(gpa, entry, handler, event, options)` | Runs the handler for one event. The entry point is the one that `main` calls. The options set the environment variables and the metadata of the invocation. |
+| `result.expectSuccess()` | The response, or a test failure when the handler returned an error. |
+| `result.expectError(err)` | A test failure unless the handler returned this error. |
+| `testing.urlEvent`, `sqsEvent`, `eventBridgeEvent`, `s3Event`, `dynamodbEvent` | Encode the payload that the service sends. Fields that you leave out have a default. |
+| `testing.Tester` | A fake of the Lambda Runtime API, to send several events to one instance or to test `on_shutdown`. |
+
+> [!NOTE]
+> Zig’s test runner fails a test that logs an error, also through `lambda.log`.
 
 ## Demos
 Each demo installs both `zig-out/bin/bootstrap` and `zig-out/lambda.zip`.
@@ -497,6 +679,12 @@ _Only use this method when you assume the function won’t behave as expected in
 Streams a response to the client and continues execution after the response completes:
 ```console
 zig build demo:stream --release -Darch=ARCH_OPTION
+```
+
+### Events
+Processes the events of [SQS, EventBridge, S3, and DynamoDB](#events-of-aws-services) in one function, and has a test:
+```console
+zig build demo:events --release -Darch=ARCH_OPTION
 ```
 
 ### Lambda URLs
